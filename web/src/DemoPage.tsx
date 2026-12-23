@@ -1,6 +1,4 @@
-'use client';
-
-import {Fragment, useCallback, useEffect, useRef, useState} from 'react';
+import {Fragment, memo, useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import type {CSSProperties, ReactNode} from 'react';
 import {Layout, LayoutContent, LayoutHeader, LayoutPanel, StackItem, VStack, HStack} from '@astryxdesign/core/Layout';
 import {Grid} from '@astryxdesign/core/Grid';
@@ -46,18 +44,25 @@ const SIGNAL: Record<Key, string> = {fsm: 'l_fsm', mic: 'l_mic', vmc: 'l_vmc', c
 const WINDOW = 200; // số chu kỳ clock hiện trên dạng sóng
 
 type Ev = {id: number; cycle: number; tick: number; k: Key; from: number; to: number; lat: number};
+type LatRow = {tick: number; fsm?: number; mic?: number; vmc?: number; cpu?: number};
+type PendingLat = {tick: number; tickCycle: number; row: LatRow};
 type Wave = {tick: number[]; sensor: number[]; night: number[]} & Record<Key, number[]>;
 type Sim = {
   fsm: Fsm; mic: Micro; vmc: Vmicro; cpu: Cpu;
-  cycle: number; ticks: number; div: number; tick: number; rst: number; since: number; mism: number;
-  lat: Record<Key, number | null>; irAddr: number; wave: Wave; log: Ev[]; evId: number; hist: Record<Key, number[]>; latSeq: Record<Key, number[]>;
+  cycle: number; ticks: number; div: number; tick: number; rst: number; since: number;
+  mism: Record<Key, number>;
+  lat: Record<Key, number | null>; irAddr: number; wave: Wave; log: Ev[]; evId: number;
+  hist: Record<Key, number[]>; latRows: LatRow[]; latRev: number; pending: Record<Key, PendingLat[]>;
 };
 
 function freshSim(): Sim {
   return {
     fsm: new Fsm(), mic: new Micro(DATA.micro), vmc: new Vmicro(DATA.vmicro), cpu: new Cpu(DATA.imem),
-    cycle: 0, ticks: 0, div: 0, tick: 0, rst: 2, since: 0, mism: 0,
-    lat: {fsm: null, mic: null, vmc: null, cpu: null}, irAddr: 0, log: [], evId: 0, hist: {fsm: [], mic: [], vmc: [], cpu: []}, latSeq: {fsm: [], mic: [], vmc: [], cpu: []},
+    cycle: 0, ticks: 0, div: 0, tick: 0, rst: 2, since: 0,
+    mism: {fsm: 0, mic: 0, vmc: 0, cpu: 0},
+    lat: {fsm: null, mic: null, vmc: null, cpu: null}, irAddr: 0, log: [], evId: 0,
+    hist: {fsm: [], mic: [], vmc: [], cpu: []}, latRows: [], latRev: 0,
+    pending: {fsm: [], mic: [], vmc: [], cpu: []},
     wave: {tick: [], sensor: [], night: [], fsm: [], mic: [], vmc: [], cpu: []},
   };
 }
@@ -74,25 +79,51 @@ function clock(s: Sim, tdiv: number, night: boolean, sensor: boolean) {
   if (inp.tick && !rst) {
     s.ticks++;
     s.since = 1;
-    const v = KEYS.map(k => s[k].lights());
+    const ref = s.fsm.lights();
     for (const k of KEYS) {
-      s.hist[k].push(s[k].lights());
+      const cur = s[k].lights();
+      s.hist[k].push(cur);
       if (s.hist[k].length > 90) s.hist[k].shift();
+      if (k !== 'fsm' && cur !== ref) s.mism[k]++;
     }
-    if (v.some(x => x !== v[0])) s.mism++;
   } else {
     s.since++;
   }
   if (!rst && s.cpu.st === 0) s.irAddr = s.cpu.pc;
-  for (const k of KEYS) {
-    const before = s[k].lights();
-    s[k].step(inp);
-    if (!rst && s.ticks > 0 && s[k].lights() !== before) {
-      s.lat[k] = s.since;
-      s.latSeq[k].push(s.since);
-      if (s.latSeq[k].length > 30) s.latSeq[k].shift();
-      s.log.unshift({id: s.evId++, cycle: s.cycle, tick: s.ticks, k, from: before, to: s[k].lights(), lat: s.since});
+  const before: Record<Key, number> = {
+    fsm: s.fsm.lights(), mic: s.mic.lights(), vmc: s.vmc.lights(), cpu: s.cpu.lights(),
+  };
+  for (const k of KEYS) s[k].step(inp);
+  if (!rst && s.ticks > 0) {
+    const afterFsm = s.fsm.lights();
+    if (afterFsm !== before.fsm) {
+      const row: LatRow = {tick: s.ticks, fsm: 1};
+      s.latRows.push(row);
+      if (s.latRows.length > 30) s.latRows.shift();
+      s.latRev++;
+      s.lat.fsm = 1;
+      for (const k of KEYS) {
+        if (k === 'fsm') continue;
+        s.pending[k].push({tick: s.ticks, tickCycle: s.cycle, row});
+        if (s.pending[k].length > 16) s.pending[k].shift();
+      }
+      s.log.unshift({id: s.evId++, cycle: s.cycle, tick: s.ticks, k: 'fsm', from: before.fsm, to: afterFsm, lat: 1});
       if (s.log.length > 300) s.log.pop();
+    }
+    for (const k of KEYS) {
+      if (k === 'fsm') continue;
+      const afterK = s[k].lights();
+      if (afterK !== before[k]) {
+        const p = s.pending[k].shift();
+        const lat = p ? (s.cycle - p.tickCycle) + 1 : s.since;
+        if (p) {
+          p.row[k] = lat;
+          s.latRev++;
+        }
+        s.lat[k] = lat;
+        s.log.unshift({id: s.evId++, cycle: s.cycle, tick: p ? p.tick : s.ticks, k, from: before[k], to: afterK, lat});
+        if (s.log.length > 300) s.log.pop();
+      }
     }
   }
   if (!rst) {
@@ -231,9 +262,10 @@ function Head({x, y, bits, isVertical}: {x: number; y: number; bits: number; isV
 
 function Crossroad({l, night, sensor, onCar}: {l: number; night: boolean; sensor: boolean; onCar: () => void}) {
   const ns = (l >> 3) & 7, ew = l & 7;
+  const [carFocused, setCarFocused] = useState(false);
   return (
-    <svg width="100%" height={300} viewBox="0 0 520 330" preserveAspectRatio="xMidYMid meet" role="img"
-      aria-label={`Ngã tư: đường chính Bắc–Nam ${PHASE[l] ?? ''}, ${sensor ? 'có xe chờ ở đường phụ' : 'đường phụ trống'}${night ? ', ban đêm' : ''}`}>
+    <svg width="100%" height={300} viewBox="0 0 520 330" preserveAspectRatio="xMidYMid meet" role="group"
+      aria-label={`Ngã tư: pha ${PHASE[l] ?? '?'}, ${sensor ? 'có xe chờ ở đường phụ' : 'đường phụ trống'}${night ? ', ban đêm' : ''}`}>
       <rect x={-1500} y={-100} width={3520} height={530} fill="var(--color-background-green)" />
       {/* đường chính Bắc–Nam và đường phụ Đông–Tây */}
       <rect x={220} y={-100} width={80} height={530} fill="var(--color-data-gray-2)" />
@@ -247,14 +279,27 @@ function Crossroad({l, night, sensor, onCar}: {l: number; night: boolean; sensor
       <line x1={260} y1={212} x2={300} y2={212} stroke="var(--color-background-card)" strokeWidth={4} />
       <line x1={213} y1={165} x2={213} y2={205} stroke="var(--color-background-card)" strokeWidth={4} />
       <line x1={307} y1={125} x2={307} y2={165} stroke="var(--color-background-card)" strokeWidth={4} />
+      {/* lớp tối ban đêm đặt dưới đèn và nhãn để không làm mờ tín hiệu */}
+      {night && <rect x={-1500} y={-100} width={3520} height={530} fill="var(--color-on-light)" opacity={0.28} pointerEvents="none" />}
       {/* đèn */}
       <Head x={192} y={58} bits={ns} isVertical />
       <Head x={308} y={218} bits={ns} isVertical />
       <Head x={150} y={213} bits={ew} isVertical={false} />
       <Head x={316} y={97} bits={ew} isVertical={false} />
       {/* xe chờ ở đường phụ: bấm để bật/tắt cảm biến */}
-      <g role="button" tabIndex={0} aria-label={sensor ? 'Bỏ xe ở đường phụ' : 'Thêm xe ở đường phụ'}
-        onClick={onCar} onKeyDown={e => (e.key === 'Enter' || e.key === ' ') && onCar()} style={{cursor: 'pointer'}}>
+      <g role="button" tabIndex={0} aria-pressed={sensor}
+        aria-label={sensor ? 'Bỏ xe ở đường phụ' : 'Thêm xe ở đường phụ'}
+        onClick={onCar}
+        onFocus={() => setCarFocused(true)}
+        onBlur={() => setCarFocused(false)}
+        onKeyDown={e => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            e.stopPropagation();
+            onCar();
+          }
+        }}
+        style={{cursor: 'pointer', outline: 'none'}}>
         <rect x={40} y={168} width={170} height={36} fill="var(--color-data-gray-2)" />
         {sensor ? (
           <g>
@@ -264,12 +309,15 @@ function Crossroad({l, night, sensor, onCar}: {l: number; night: boolean; sensor
         ) : (
           <text x={60} y={191} fontSize={12} fill="var(--color-text-secondary)">bấm để thêm xe</text>
         )}
-        <rect x={158} y={170} width={50} height={32} rx={4} fill="none" stroke="var(--color-text-secondary)" strokeDasharray="3 3" opacity={0.6} />
+        <rect x={158} y={170} width={50} height={32} rx={4} fill="none"
+          stroke={carFocused ? 'var(--color-data-categorical-blue)' : 'var(--color-text-secondary)'}
+          strokeWidth={carFocused ? 2.5 : 1}
+          strokeDasharray={carFocused ? undefined : '3 3'}
+          opacity={carFocused ? 1 : 0.6} />
       </g>
-      <text x={345} y={325} fontSize={12} fill="var(--color-text-secondary)" transform="rotate(-90 345 325)">Đường chính (Bắc–Nam)</text>
-      <text x={14} y={246} fontSize={12} fill="var(--color-text-secondary)">Đường phụ (Đông–Tây)</text>
-      <text x={16} y={34} fontSize={26} fontWeight={600} fill="var(--color-text-primary)">{PHASE[l] ?? '?'}</text>
-      {night && <rect x={-1500} y={-100} width={3520} height={530} fill="var(--color-on-light)" opacity={0.28} pointerEvents="none" />}
+      <text x={345} y={325} fontSize={12} fill={night ? 'var(--color-background-card)' : 'var(--color-text-secondary)'} transform="rotate(-90 345 325)">Đường chính (Bắc–Nam)</text>
+      <text x={14} y={246} fontSize={12} fill={night ? 'var(--color-background-card)' : 'var(--color-text-secondary)'}>Đường phụ (Đông–Tây)</text>
+      <text x={16} y={34} fontSize={26} fontWeight={600} fill={night ? 'var(--color-background-card)' : 'var(--color-text-primary)'}>{PHASE[l] ?? '?'}</text>
     </svg>
   );
 }
@@ -288,8 +336,14 @@ function innerScroller(el: HTMLElement | null): HTMLElement | null {
 
 function Listing({lines, cur}: {lines: string[]; cur: number}) {
   const pre = useRef<HTMLPreElement>(null);
+  const scrollerRef = useRef<HTMLElement | null>(null);
+  const codeText = useMemo(() => lines.join('\n'), [lines]);
+  const hl = useMemo(() => [cur + 1], [cur]);
   useEffect(() => {
-    const sc = innerScroller(pre.current);
+    if (!scrollerRef.current || !scrollerRef.current.isConnected) {
+      scrollerRef.current = innerScroller(pre.current);
+    }
+    const sc = scrollerRef.current;
     if (!sc) return;
     const lineH = sc.scrollHeight / Math.max(1, lines.length);
     const top = cur * lineH;
@@ -300,12 +354,12 @@ function Listing({lines, cur}: {lines: string[]; cur: number}) {
   return (
     <CodeBlock
       ref={pre}
-      code={lines.join('\n')}
+      code={codeText}
       language="plaintext"
       container="card"
       hasLanguageLabel={false}
       hasCopyButton={false}
-      highlightLines={[cur + 1]}
+      highlightLines={hl}
       size="sm"
       width="100%"
       maxHeight={330}
@@ -390,6 +444,8 @@ function inspect(k: Key, s: Sim, night: boolean, sensor: boolean) {
       ['R3', hex(c.r[3], 2)],
       ['Z', `${c.z}`],
       ['bước', ['FETCH', 'EXEC', 'HALT'][c.st] ?? '?'],
+      ['tick_flag', `${c.tick_flag}`],
+      ['overrun', c.overrun ? '1 (mất tick)' : '0'],
     ],
     lines: CPU_LINES,
     cur: s.irAddr,
@@ -462,23 +518,38 @@ const GRID_STROKE = 'var(--color-border)';
 const LINE_PROPS = {type: 'linear', strokeLinejoin: 'miter', strokeLinecap: 'butt', dot: false, isAnimationActive: false} as const;
 
 // ---- thẻ số liệu của một bộ điều khiển ----
+const SPARK_MARGIN = {top: 4, right: 0, left: 0, bottom: 2};
+const LAT_MARGIN = {top: 12, right: 16, left: 0, bottom: 4};
+const LAT_CURSOR = {stroke: GRID_STROKE};
+
 function ControllerTile({k, s}: {k: Key; s: Sim}) {
   const l = s[k].lights();
   const same = l === s.fsm.lights();
-  const spark = s.hist[k].map((v, i) => ({i, v: PHASE_RANK[v] ?? 0}));
+  const hasMism = k !== 'fsm' && s.mism[k] > 0;
+  const isOverrun = k === 'cpu' && s.cpu.overrun === 1;
+  const spark = useMemo(() => s.hist[k].map((v, i) => ({i, v: PHASE_RANK[v] ?? 0})), [k, s.ticks]); // eslint-disable-line react-hooks/exhaustive-deps
   return (
     <Card padding={4}>
       <VStack gap={2}>
-        <HStack gap={2} vAlign="center">
-          <StatusDot variant={same ? 'success' : 'warning'} label={same ? 'Cùng đèn với FSM' : 'Chưa đổi theo FSM'}
-            tooltip={same ? 'Cùng đèn với FSM' : 'Đang trễ so với FSM'} isPulsing={!same} />
-          <Text type="label" color="secondary">{TITLES[k]}</Text>
+        <HStack gap={2} vAlign="center" hAlign="between">
+          <HStack gap={2} vAlign="center">
+            <StatusDot variant={isOverrun ? 'error' : same ? 'success' : 'warning'}
+              label={isOverrun ? 'CPU bỏ lỡ tick (overrun)' : same ? 'Cùng đèn với FSM' : 'Chưa đổi theo FSM'}
+              tooltip={isOverrun ? 'CPU bỏ lỡ tick (overrun)' : same ? 'Cùng đèn với FSM' : 'Đang trễ so với FSM'}
+              isPulsing={isOverrun || !same} />
+            <Heading level={3} accessibilityLevel={2}>{TITLES[k]}</Heading>
+          </HStack>
+          {isOverrun ? (
+            <Token size="sm" color="orange" label="overrun" />
+          ) : hasMism ? (
+            <Token size="sm" color="orange" label={`lệch ${s.mism[k]}`} />
+          ) : null}
         </HStack>
         <HStack gap={3} vAlign="center" hAlign="between">
           <HStack gap={2} vAlign="center">
-            <Heading level={2}>{PHASE[l] ?? '?'}</Heading>
+            <Text hasTabularNumbers style={{fontSize: '1.5rem', fontWeight: 600, lineHeight: 1.2}}>{PHASE[l] ?? '?'}</Text>
             <Text type="supporting" color="secondary" hasTabularNumbers>
-              {s.lat[k] === null ? '' : `trễ ${s.lat[k]} ck`}
+              {s.lat[k] === null ? '—' : `trễ ${s.lat[k]} ck`}
             </Text>
           </HStack>
           <svg width={118} height={20} viewBox="0 0 118 20" role="img" aria-label={`Đèn Bắc–Nam và Đông–Tây của ${TITLES[k]}`}>
@@ -487,7 +558,7 @@ function ControllerTile({k, s}: {k: Key; s: Sim}) {
           </svg>
         </HStack>
         <ResponsiveContainer width="100%" height={40}>
-          <LineChart data={spark} margin={{top: 4, right: 0, left: 0, bottom: 2}}>
+          <LineChart data={spark} margin={SPARK_MARGIN}>
             <YAxis hide domain={[0, 5]} />
             <Line {...LINE_PROPS} type="stepAfter" dataKey="v" stroke={LINE_COLOR[k]} strokeWidth={1.25} />
           </LineChart>
@@ -498,20 +569,38 @@ function ControllerTile({k, s}: {k: Key; s: Sim}) {
 }
 
 // ---- dải pha theo tick (giống dải uptime của mẫu) ----
-function PhaseStrip({k, s}: {k: Key; s: Sim}) {
-  const h = s.hist[k];
-  const n = Math.max(1, h.length);
+const PhaseStrip = memo(function PhaseStrip({k, hist, ticks}: {k: Key; hist: number[]; ticks: number}) {
+  const n = Math.max(1, hist.length);
   return (
     <svg width="100%" height={30} viewBox={`0 0 ${n} 1`} preserveAspectRatio="none" role="img"
-      aria-label={`Pha của ${TITLES[k]} ở ${h.length} tick gần nhất`}>
-      {h.map((v, i) => (
+      aria-label={`Pha của ${TITLES[k]} ở ${hist.length} tick gần nhất`}>
+      {hist.map((v, i) => (
         <rect key={i} x={i + 0.08} y={0} width={0.84} height={1} fill={phaseColor(v)}>
-          <title>{`Tick ${s.ticks - h.length + i + 1}: ${PHASE[v] ?? '?'}`}</title>
+          <title>{`Tick ${ticks - hist.length + i + 1}: ${PHASE[v] ?? '?'}`}</title>
         </rect>
       ))}
     </svg>
   );
-}
+}, (a, b) => a.k === b.k && a.ticks === b.ticks);
+
+const LatencyChart = memo(function LatencyChart({rows, rev}: {rows: LatRow[]; rev: number}) {
+  const data = useMemo(() => rows.map(r => ({...r})), [rows, rev]); // eslint-disable-line react-hooks/exhaustive-deps
+  return (
+    <ResponsiveContainer width="100%" height={240}>
+      <LineChart data={data} margin={LAT_MARGIN}>
+        <CartesianGrid horizontal vertical={false} stroke={GRID_STROKE} />
+        <XAxis dataKey="tick" tick={AXIS_TICK} axisLine={false} tickLine={false} />
+        <YAxis tick={AXIS_TICK} axisLine={false} tickLine={false} width={40} />
+        <Tooltip
+          cursor={LAT_CURSOR}
+          labelFormatter={l => `Tick ${l}`}
+          formatter={(v, name) => [`${v} chu kỳ`, name]}
+        />
+        {KEYS.map(k => <Line {...LINE_PROPS} key={k} dataKey={k} name={TITLES[k]} stroke={LINE_COLOR[k]} strokeWidth={1.5} />)}
+      </LineChart>
+    </ResponsiveContainer>
+  );
+}, (a, b) => a.rev === b.rev);
 
 function RailSection({icon, iconColor, title, subtitle, badge, hasStickyHeader = false, children}: {
   icon: IconType; iconColor: 'accent' | 'secondary'; title: string; subtitle: string; badge: ReactNode;
@@ -539,12 +628,17 @@ function latTone(n: number): 'green' | 'yellow' | 'orange' {
   return n <= 1 ? 'green' : n <= 6 ? 'yellow' : 'orange';
 }
 
-function ChangeFeed({s, hasStickyHeader = false}: {s: Sim; hasStickyHeader?: boolean}) {
-  const items = s.log.slice(0, 24);
+const ChangeFeed = memo(function ChangeFeed({log, ticks, hasStickyHeader = false}: {
+  log: Ev[]; ticks: number; evId: number; hasStickyHeader?: boolean;
+}) {
+  const items = log.slice(0, 24);
+  const subtitle = log.length > items.length
+    ? `${items.length}/${log.length} lần đổi gần nhất · mới nhất ở trên`
+    : `${log.length} lần đổi gần nhất · mới nhất ở trên`;
   return (
     <RailSection icon={BellAlertIcon} iconColor="accent" title="Nhật ký đổi pha"
-      subtitle={`${s.log.length} lần đổi gần nhất · mới nhất ở trên`}
-      badge={<Badge label={`tick ${s.ticks}`} variant="neutral" />} hasStickyHeader={hasStickyHeader}>
+      subtitle={subtitle}
+      badge={<Badge label={`tick ${ticks}`} variant="neutral" />} hasStickyHeader={hasStickyHeader}>
       {items.length === 0 ? (
         <EmptyState title="Chưa đổi pha" description="Bấm Chạy hoặc +1 tick để bắt đầu." isCompact
           icon={<Icon icon={ClockIcon} size="lg" />} />
@@ -561,7 +655,7 @@ function ChangeFeed({s, hasStickyHeader = false}: {s: Sim; hasStickyHeader?: boo
       )}
     </RailSection>
   );
-}
+}, (a, b) => a.evId === b.evId && a.ticks === b.ticks && a.hasStickyHeader === b.hasStickyHeader);
 
 function RegisterPanel({k, rows, hasStickyHeader = false}: {k: Key; rows: Array<[string, string]>; hasStickyHeader?: boolean}) {
   return (
@@ -595,6 +689,7 @@ export default function TrafficDemoPage() {
     clock(sim.current, +L.tdiv, L.night, L.sensor);
   }, []);
   const reset = useCallback(() => {
+    setRunning(false);
     sim.current = freshSim();
     one();
     one();
@@ -631,10 +726,12 @@ export default function TrafficDemoPage() {
       redraw();
     }
   }, [reset, redraw]);
-  const mounted = useRef(false);
+  const prevTdiv = useRef(tdiv);
   useEffect(() => {
-    if (mounted.current) reset();
-    mounted.current = true;
+    if (prevTdiv.current !== tdiv) {
+      prevTdiv.current = tdiv;
+      reset();
+    }
   }, [tdiv, reset]);
 
   useEffect(() => {
@@ -643,12 +740,14 @@ export default function TrafficDemoPage() {
     const frame = (t: number) => {
       const L = live.current, td = +L.tdiv;
       const rate = {t1: td, t4: 4 * td, t12: 12 * td, c8: 8}[L.speed] ?? td;
-      acc += Math.min(0.25, (t - last) / 1000) * rate;
+      acc += Math.min(0.25, Math.max(0, (t - last) / 1000)) * rate;
       last = t;
       let n = Math.floor(acc);
       acc -= n;
-      while (n-- > 0) one();
-      redraw();
+      if (n > 0) {
+        while (n-- > 0) one();
+        redraw();
+      }
       raf = requestAnimationFrame(frame);
     };
     raf = requestAnimationFrame(frame);
@@ -657,8 +756,11 @@ export default function TrafficDemoPage() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (e.ctrlKey || e.metaKey || e.altKey || tag === 'INPUT') return;
+      const el = e.target as HTMLElement | null;
+      if (
+        e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey ||
+        el?.closest('input, textarea, select, button, a, [contenteditable="true"], [role="button"], [role="switch"], [role="radio"], [role="combobox"], [role="listbox"], [role="option"]')
+      ) return;
       const k = e.key.toLowerCase();
       if (k === ' ') { e.preventDefault(); setRunning(r => !r); }
       else if (k === 't') stepTick();
@@ -673,11 +775,6 @@ export default function TrafficDemoPage() {
 
   const s = sim.current;
   const info = inspect(tab, s, night, sensor) as {rows: Array<[string, string]>; lines: string[]; cur: number};
-  const latData = s.latSeq.fsm.map((_, i) => {
-    const row: Record<string, number> = {i: i + 1};
-    for (const k of KEYS) if (s.latSeq[k][i] !== undefined) row[k] = s.latSeq[k][i];
-    return row;
-  });
 
   return (
     <Theme theme={themes[defaultThemeSlug]} mode="light">
@@ -771,10 +868,10 @@ export default function TrafficDemoPage() {
                               <Heading level={4} accessibilityLevel={3}>{TITLES[k]}</Heading>
                             </HStack>
                             <Text type="supporting" color="secondary" hasTabularNumbers>
-                              {s.mism === 0 ? 'khớp FSM ở mọi tick' : `lệch ở ${s.mism} tick`}
+                              {k === 'fsm' ? 'mốc chuẩn (FSM)' : s.mism[k] === 0 ? 'khớp FSM ở mọi tick' : `lệch ở ${s.mism[k]} tick`}
                             </Text>
                           </HStack>
-                          <PhaseStrip k={k} s={s} />
+                          <PhaseStrip k={k} hist={s.hist[k]} ticks={s.ticks} />
                         </VStack>
                       </Fragment>
                     ))}
@@ -788,15 +885,7 @@ export default function TrafficDemoPage() {
                         <Heading level={3}>Độ trễ đổi đèn</Heading>
                         <Text type="supporting" color="secondary">Số chu kỳ clock từ tick đến lúc đèn đổi, ở từng lần đổi pha</Text>
                       </VStack>
-                      <ResponsiveContainer width="100%" height={240}>
-                        <LineChart data={latData} margin={{top: 12, right: 16, left: 0, bottom: 4}}>
-                          <CartesianGrid horizontal vertical={false} stroke={GRID_STROKE} />
-                          <XAxis dataKey="i" tick={AXIS_TICK} axisLine={false} tickLine={false} />
-                          <YAxis tick={AXIS_TICK} axisLine={false} tickLine={false} width={40} />
-                          <Tooltip cursor={{stroke: GRID_STROKE}} />
-                          {KEYS.map(k => <Line {...LINE_PROPS} key={k} dataKey={k} name={TITLES[k]} stroke={LINE_COLOR[k]} strokeWidth={1.5} />)}
-                        </LineChart>
-                      </ResponsiveContainer>
+                      <LatencyChart rows={s.latRows} rev={s.latRev} />
                       <HStack gap={6} vAlign="center" wrap="wrap">
                         {KEYS.map(k => <LegendDot key={k} color={LINE_COLOR[k]} label={TITLES[k]} />)}
                       </HStack>
@@ -816,7 +905,7 @@ export default function TrafficDemoPage() {
 
               {isNarrow && (
                 <VStack gap={4}>
-                  <Card padding={0}><ChangeFeed s={s} /></Card>
+                  <Card padding={0}><ChangeFeed log={s.log} ticks={s.ticks} evId={s.evId} /></Card>
                   <Card padding={0}><RegisterPanel k={tab} rows={info.rows} /></Card>
                 </VStack>
               )}
@@ -829,7 +918,7 @@ export default function TrafficDemoPage() {
               <VStack gap={0}>
                 <RegisterPanel k={tab} rows={info.rows} hasStickyHeader />
                 <Divider />
-                <ChangeFeed s={s} hasStickyHeader />
+                <ChangeFeed log={s.log} ticks={s.ticks} evId={s.evId} hasStickyHeader />
               </VStack>
             </LayoutPanel>
           )
