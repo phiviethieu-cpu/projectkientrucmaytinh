@@ -1,5 +1,6 @@
 # kết quả mô phỏng và tổng hợp (sinh lại bằng scripts/)
 sim/
+!web/src/sim/
 synth/
 variants/ped/sim/
 *.vvp
